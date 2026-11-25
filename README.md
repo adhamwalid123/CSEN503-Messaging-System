@@ -1,1 +1,16 @@
-# CSEN503-Messaging-System
+
+# CSEN503 - Real-Time Messaging System
+
+A real-time client-server messaging application.
+
+## Course
+CSEN 503 - Computer Networks
+
+## Team Members
+- Student 1
+- Student 2
+- Student 3
+- Student 4
+
+## Project Status
+Planning and setup phase.
