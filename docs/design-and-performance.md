@@ -36,7 +36,8 @@
   - The server accepts group messages only from members and sends/stores them for group members. A member who was offline receives stored group messages on the next login; the client deduplicates by ID.
   - `#general` is intentionally shared with all registered accounts.
   - **Limit:** Membership is fixed at creation; there is no later add/remove-member or invitation-acceptance flow.
-- End-to-end encryption, UDP transport, peer-to-peer transport, and a native client are alternative rubric features and are not claimed as implemented.
+- **End-to-end encryption:** AES-256-GCM is an optional browser bonus feature. Participants enter the same shared passphrase out-of-band; the browser derives a 256-bit key with PBKDF2-SHA-256 and unique random 96-bit IVs. The Java server stores and relays the ciphertext. It never receives or logs the passphrase or plaintext. A wrong passphrase produces an explicit decryption warning.
+- UDP transport, peer-to-peer transport, and a native client are alternative rubric features and are not claimed as implemented.
 
 ### 4. Performance evaluation
 
