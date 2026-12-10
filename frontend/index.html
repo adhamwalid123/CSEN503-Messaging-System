@@ -145,6 +145,10 @@
         <label for="proto">Connection protocol</label>
         <select id="proto"><option value="json">JSON</option><option value="custom">Custom protocol</option></select>
       </div>
+      <div class="field">
+        <label for="e2eKey">Shared encryption passphrase (optional)</label>
+        <input id="e2eKey" type="password" placeholder="Only people with this passphrase can read these messages" autocomplete="off" maxlength="128">
+      </div>
       <button class="primary" id="go" type="submit">Continue to chat <span aria-hidden="true">→</span></button>
     </form>
     <p class="login-foot">A little friendlier, one message at a time.</p>
@@ -195,6 +199,8 @@ let ws, user, password, proto, authMode, authenticated = false, to = '#general',
 const msgs = new Map();      // id -> message (Map = automatic de-duplication)
 const pending = new Map();   // id -> {msg, t0}  (sent but not yet ACKed; re-sent after reconnect)
 const groups = new Set(['#general']);
+let encryptionPassphrase = '';
+const encryptionKeys = new Map();
 
 // ---- the two application-layer protocols (must match the server) ----
 const b64e = s => btoa(unescape(encodeURIComponent(s)));
@@ -203,6 +209,74 @@ const enc = m => proto === 'json' ? JSON.stringify(m)
   : [m.type, m.id, m.from || '', m.to || '', m.ts || 0, b64e(m.text || '')].join('|');
 const dec = r => { if (proto === 'json') return JSON.parse(r);
   const p = r.split('|'); return {type:p[0], id:p[1], from:p[2], to:p[3], ts:+p[4], text:b64d(p[5])}; };
+
+const bytesToBase64Url = bytes => {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+};
+const base64UrlToBytes = value => {
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = base64 + '='.repeat((4 - base64.length % 4) % 4);
+  const binary = atob(padded);
+  return Uint8Array.from(binary, character => character.charCodeAt(0));
+};
+
+async function encryptionKey(target) {
+  const conversation = target.startsWith('#')
+    ? target
+    : [user, target].sort().join('|');
+  if (encryptionKeys.has(conversation)) return encryptionKeys.get(conversation);
+  const encoder = new TextEncoder();
+  const material = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(encryptionPassphrase),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+  const key = await crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: encoder.encode('CSEN503-E2E-' + conversation),
+      iterations: 100000,
+      hash: 'SHA-256'
+    },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+  encryptionKeys.set(conversation, key);
+  return key;
+}
+
+async function encryptFor(target, plaintext) {
+  if (!encryptionPassphrase) return plaintext;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    await encryptionKey(target),
+    new TextEncoder().encode(plaintext)
+  );
+  return 'E2E1|' + bytesToBase64Url(iv) + '|' + bytesToBase64Url(new Uint8Array(cipher));
+}
+
+async function decryptFor(target, text) {
+  if (!encryptionPassphrase || !text.startsWith('E2E1|')) return text;
+  try {
+    const parts = text.split('|');
+    if (parts.length !== 3) return '[Unable to decrypt]';
+    const plaintext = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: base64UrlToBytes(parts[1]) },
+      await encryptionKey(target),
+      base64UrlToBytes(parts[2])
+    );
+    return new TextDecoder().decode(plaintext);
+  } catch (error) {
+    return '[Unable to decrypt - wrong shared passphrase]';
+  }
+}
 
 $('authMode').onchange = () => {
   const registering = $('authMode').value === 'REGISTER';
@@ -216,6 +290,8 @@ $('loginForm').onsubmit = e => {
   password = $('password').value;
   proto = $('proto').value;
   authMode = $('authMode').value;
+  encryptionPassphrase = $('e2eKey').value;
+  encryptionKeys.clear();
   if (!/^[A-Za-z0-9_]{2,20}$/.test(user)) return alert('Username: 2-20 letters, digits or _');
   if (password.length < 8 || password.length > 128) return alert('Password must be 8-128 characters.');
   authenticated = false;
@@ -319,7 +395,14 @@ function handle(m, connection) {
   else if (m.type === 'GROUP_CREATED') { groups.add(m.to); to = m.to; chats(); }
   else if (m.type === 'ACK') { const p = pending.get(m.id);
     if (p) { $('status').textContent = `Online · ${proto} · ${(performance.now() - p.t0).toFixed(0)} ms`; pending.delete(m.id); render(); } }
-  else if (m.type === 'MSG') { msgs.set(m.id, m); if (m.to.startsWith('#')) groups.add(m.to); chats(); }
+  else if (m.type === 'MSG') {
+    decryptFor(m.to, m.text).then(plaintext => {
+      const readable = {...m, text: plaintext};
+      msgs.set(readable.id, readable);
+      if (readable.to.startsWith('#')) groups.add(readable.to);
+      chats();
+    });
+  }
   else if (m.type === 'ERR') {
     alert(m.text);
     if (!authenticated) {
@@ -400,11 +483,15 @@ $('grp').onclick = () => {
   }));
 };
 
-$('f').onsubmit = e => {
+$('f').onsubmit = async e => {
   e.preventDefault(); const text = $('txt').value.trim(); if (!text) return;
-  const msg = {type:'MSG', id:Date.now().toString(36) + Math.random().toString(36).slice(2, 10), from:user, to, ts:Date.now(), text};
-  msgs.set(msg.id, msg); pending.set(msg.id, {msg, t0: performance.now()});
-  if (ws && ws.readyState === 1) ws.send(enc(msg));
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+  const encryptedText = await encryptFor(to, text);
+  const wireMessage = {type:'MSG', id, from:user, to, ts:Date.now(), text:encryptedText};
+  const displayMessage = {...wireMessage, text};
+  msgs.set(displayMessage.id, displayMessage);
+  pending.set(displayMessage.id, {msg:wireMessage, t0: performance.now()});
+  if (ws && ws.readyState === 1) ws.send(enc(wireMessage));
   $('txt').value = ''; resizeComposer(); render();
 };
 
